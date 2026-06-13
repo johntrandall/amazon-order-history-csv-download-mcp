@@ -566,6 +566,8 @@ export async function fetchOrders(
     // Extract orders from all pages
     let pageNum = 1;
     let hasMore = true;
+    let consecutiveEmptyPages = 0;
+    let preNavUrl = "";
 
     while (hasMore) {
       console.error(`[fetch-orders] Extracting page ${pageNum}...`);
@@ -588,6 +590,22 @@ export async function fetchOrders(
         0,
       );
 
+      // No-progress guard: break if two consecutive pages return 0 headers.
+      // Amazon Business (and occasionally .com) can return a "next" button that
+      // navigates back to the same page; without this guard the loop runs until
+      // HTTP idle timeout. See PR #3 / orders-MCP pagination loop diagnosis.
+      if (pageHeaders.length === 0) {
+        consecutiveEmptyPages++;
+        if (consecutiveEmptyPages >= 2) {
+          console.error(
+            `[fetch-orders] Breaking: ${consecutiveEmptyPages} consecutive empty pages`,
+          );
+          break;
+        }
+      } else {
+        consecutiveEmptyPages = 0;
+      }
+
       // Check if we've hit the max
       if (maxOrders && result.orders.length >= maxOrders) {
         result.orders = result.orders.slice(0, maxOrders);
@@ -598,9 +616,21 @@ export async function fetchOrders(
       hasMore = await hasNextPage(page);
       console.error(`[fetch-orders] Has next page: ${hasMore}`);
       if (hasMore && result.orders.length < (maxOrders || 1000)) {
+        preNavUrl = page.url();
         const navigated = await goToNextPage(page);
         console.error(`[fetch-orders] Navigated to next: ${navigated}`);
         if (!navigated) break;
+
+        // URL-equality guard: if the post-navigation URL matches the pre-nav URL
+        // (Amazon Business pagination bug — clicking "Next" returns same page),
+        // treat as end-of-pagination.
+        const postNavUrl = page.url();
+        if (postNavUrl === preNavUrl) {
+          console.error(
+            `[fetch-orders] Breaking: post-nav URL matches pre-nav URL (${postNavUrl}) — pagination not advancing`,
+          );
+          break;
+        }
         pageNum++;
       } else {
         hasMore = false;
