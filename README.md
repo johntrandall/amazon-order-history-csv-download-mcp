@@ -349,6 +349,20 @@ See [AGENTS.md](AGENTS.md) for detailed architecture documentation.
 - **[Model Context Protocol](https://modelcontextprotocol.io)** - Protocol specification for AI tool integration
 - **[AI DevOps Framework](https://github.com/marcusquinn/aidevops)** - Comprehensive AI infrastructure management
 
+## Related conventions & sibling projects
+
+_(Household deployment context — not part of the upstream project.)_
+
+**Canonical naming convention:** exported financial documents (transaction/order CSVs, statements, card scans) follow the household standard at `~/admin-technical/conventions/financial-document-naming.md` — folder `<property|scope>/accounts/<bank>-<type>-x<last4>/{statements,transactions,cards,notices}/`; statements `YYYY-MM-DD Statement.pdf`; exports `YYYY-MM-DD Transactions (<range>).<qfx|csv>`.
+
+**Sibling portal-fetcher / financial-data projects** (each aware of the others):
+
+- `~/dev/jkre-bookkeeping` — reference implementation of the naming convention (household bookkeeping system)
+- `~/dev/portal-gopher-app` — standalone fetcher product
+- `~/dev/portal-gopher` — pitch/business workspace for the fetcher as a standalone B2B SaaS
+- `~/dev/amazon-order-history-csv-download-mcp` — Amazon order-history CSV export fetcher (this repo)
+- `~/dev/chase-mcp-onprem` — dormant, read-only Chase MCP
+
 ## Credits
 
 This project was inspired by [AZAD](https://github.com/philipmulcahy/azad), a Chrome
