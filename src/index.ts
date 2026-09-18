@@ -19,6 +19,10 @@ import { join } from "path";
 import { homedir } from "os";
 
 import { AmazonPlugin } from "./amazon/adapter";
+import {
+  isBrowserGoneError,
+  createBrowserLock,
+} from "./core/browser/lifecycle";
 import { getRegionCodes } from "./amazon/regions";
 import {
   fetchOrders,
@@ -52,32 +56,105 @@ const BROWSER_DATA_DIR =
   process.env.AMAZON_ORDERS_BROWSER_DATA_DIR ??
   join(homedir(), ".amazon-order-history-mcp", "browser-data");
 
+// Headless mode. Default false — a *headed* browser is what makes first-run and
+// re-auth login possible, and that is the historical behaviour of this server.
+// Set AMAZON_ORDERS_HEADLESS=true for unattended/containerised deployments, but
+// note that Amazon's anti-bot is markedly more aggressive against headless
+// Chrome on the login flow; a container is usually better off staying headed on
+// a virtual display (Xvfb) than flipping this to true.
+const HEADLESS = /^(1|true|yes)$/i.test(
+  process.env.AMAZON_ORDERS_HEADLESS ?? "",
+);
+
+/**
+ * Drop the cached browser handles so the next call rebuilds them.
+ */
+function discardBrowser(): void {
+  browserContext = null;
+  page = null;
+}
+
 /**
  * Get or create browser context instance.
+ *
+ * The cached context is discarded automatically when Chromium goes away — see
+ * the 'close' listener below. Without that, a crashed or killed Chromium left a
+ * non-null-but-dead handle here and every subsequent tool call failed forever
+ * with "Target page, context or browser has been closed", while the MCP process
+ * itself stayed up and listening. launchd/Docker restart policies cannot see
+ * that failure, and an MCP `initialize` probe still succeeds against it.
+ * (Verified 2026-09-17: both amazon-orders daemons wedged exactly this way.)
  */
 async function getBrowserContext(): Promise<BrowserContext> {
   if (!browserContext) {
-    browserContext = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
-      headless: false, // Need visible browser for login
+    const context = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
+      headless: HEADLESS,
       viewport: { width: 1280, height: 800 },
       userAgent:
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     });
+
+    // Primary liveness signal. Fires on graceful close, crash, and external
+    // kill, so the very next call relaunches instead of reusing a dead handle.
+    context.on("close", () => {
+      if (browserContext === context) {
+        console.error(
+          "[browser] Chromium context closed — discarding cached handle; " +
+            "the next tool call will relaunch it.",
+        );
+        discardBrowser();
+      }
+    });
+
+    browserContext = context;
+    page = null;
   }
   return browserContext;
 }
 
 /**
  * Get or create page instance.
+ *
+ * Retries once against a freshly launched context if the cached one turns out
+ * to be dead. This is the safety net behind the 'close' listener: if the event
+ * is ever missed, the failure that actually reaches a caller still self-heals
+ * instead of wedging the server permanently.
  */
 async function getPage(): Promise<Page> {
+  try {
+    return await acquirePage();
+  } catch (error) {
+    if (!isBrowserGoneError(error)) throw error;
+    console.error(
+      `[browser] Stale browser handle detected (${String(error)}); relaunching.`,
+    );
+    discardBrowser();
+    return await acquirePage();
+  }
+}
+
+async function acquirePage(): Promise<Page> {
   const context = await getBrowserContext();
   if (!page || page.isClosed()) {
     const pages = context.pages();
-    page = pages[0] || (await context.newPage());
+    page = pages.find((candidate) => !candidate.isClosed()) ?? null;
+    if (!page) {
+      page = await context.newPage();
+    }
   }
   return page;
 }
+
+/**
+ * Serialise every tool call against the single shared browser.
+ *
+ * This server drives ONE Chromium with ONE page. Two callers running at the
+ * same time interleave navigation on that page and corrupt each other's
+ * results — Observed 2026-09-16, when two concurrent exports produced
+ * mixed-year and partial-page CSVs. The guard until now was a sentence of prose
+ * in an operator runbook; this makes it structural.
+ */
+const withBrowserLock = createBrowserLock();
 
 /**
  * Validate region parameter and return error response if invalid.
@@ -640,85 +717,178 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools };
 });
 
-// Handle tool calls
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+// Handle tool calls.
+//
+// Every call runs under withBrowserLock: the shared Chromium page cannot be
+// driven by two callers at once without corrupting both results.
+server.setRequestHandler(CallToolRequestSchema, async (request) =>
+  withBrowserLock(async () => {
+    const { name, arguments: args } = request.params;
 
-  try {
-    switch (name) {
-      case "get_amazon_orders": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!; // Validated above
+    try {
+      switch (name) {
+        case "get_amazon_orders": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!; // Validated above
 
-        // Get progress token from request meta
-        const progressToken = request.params._meta?.progressToken;
+          // Get progress token from request meta
+          const progressToken = request.params._meta?.progressToken;
 
-        const currentPage = await getPage();
-        const result = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          year: args?.year as number | undefined,
-          startDate: args?.start_date as string | undefined,
-          endDate: args?.end_date as string | undefined,
-          includeItems: args?.include_items as boolean | undefined,
-          includeShipments: args?.include_shipments as boolean | undefined,
-          fetchTrackingNumbers: args?.fetch_tracking_numbers as
-            | boolean
-            | undefined,
-          maxOrders: args?.max_orders as number | undefined,
-          onProgress: async (message, current, total) => {
-            await sendProgress(progressToken, current, total, message);
-          },
-        });
+          const currentPage = await getPage();
+          const result = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            year: args?.year as number | undefined,
+            startDate: args?.start_date as string | undefined,
+            endDate: args?.end_date as string | undefined,
+            includeItems: args?.include_items as boolean | undefined,
+            includeShipments: args?.include_shipments as boolean | undefined,
+            fetchTrackingNumbers: args?.fetch_tracking_numbers as
+              | boolean
+              | undefined,
+            maxOrders: args?.max_orders as number | undefined,
+            onProgress: async (message, current, total) => {
+              await sendProgress(progressToken, current, total, message);
+            },
+          });
 
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: "success",
-                  // Echo input parameters for debugging
-                  params: {
-                    region,
-                    year: args?.year,
-                    startDate: args?.start_date,
-                    endDate: args?.end_date,
-                    includeItems: args?.include_items,
-                    includeShipments: args?.include_shipments,
-                    fetchTrackingNumbers: args?.fetch_tracking_numbers,
-                    maxOrders: args?.max_orders,
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: "success",
+                    // Echo input parameters for debugging
+                    params: {
+                      region,
+                      year: args?.year,
+                      startDate: args?.start_date,
+                      endDate: args?.end_date,
+                      includeItems: args?.include_items,
+                      includeShipments: args?.include_shipments,
+                      fetchTrackingNumbers: args?.fetch_tracking_numbers,
+                      maxOrders: args?.max_orders,
+                    },
+                    totalOrders: result.totalFound,
+                    orders: result.orders.map((o) => ({
+                      id: o.id,
+                      date: o.date?.toISOString(),
+                      total: o.total,
+                      status: o.status?.label || "Unknown",
+                      // Use itemCount from order header (extracted from list page) or fall back to items array length
+                      itemCount: o.itemCount ?? o.items?.length ?? 0,
+                      shipmentCount: o.shipments?.length || 0,
+                      // Enhanced order header data from list page
+                      subtotal: o.subtotal,
+                      shipping: o.shipping,
+                      tax: o.tax,
+                      vat: o.vat,
+                      promotion: o.promotion,
+                      grandTotal: o.grandTotal,
+                      // Shipping address
+                      shippingAddress: o.shippingAddress,
+                      // Payment method from list page
+                      paymentMethod: o.paymentMethod,
+                      // Recipient (simple name)
+                      recipient:
+                        typeof o.recipient === "object"
+                          ? o.recipient
+                          : { name: o.recipient },
+                      // Payments from detail/invoice
+                      payments: o.payments,
+                      // Include items when extracted
+                      items: o.items?.map((i) => ({
+                        name: i.name,
+                        asin: i.asin,
+                        quantity: i.quantity,
+                        unitPrice: i.unitPrice,
+                        condition: i.condition,
+                        seller: i.seller?.name,
+                        subscriptionFrequency: i.subscriptionFrequency,
+                      })),
+                      // Include shipments when extracted
+                      shipments: o.shipments?.map((s) => ({
+                        shipmentId: s.shipmentId,
+                        status: s.status,
+                        delivered: s.delivered,
+                        trackingId: s.trackingId,
+                        carrier: s.carrier,
+                        trackingLink: s.trackingLink,
+                        itemCount: s.items?.length || 0,
+                      })),
+                    })),
+                    itemCount: result.items.length,
+                    shipmentCount: result.shipments.length,
+                    errors: result.errors,
                   },
-                  totalOrders: result.totalFound,
-                  orders: result.orders.map((o) => ({
-                    id: o.id,
-                    date: o.date?.toISOString(),
-                    total: o.total,
-                    status: o.status?.label || "Unknown",
-                    // Use itemCount from order header (extracted from list page) or fall back to items array length
-                    itemCount: o.itemCount ?? o.items?.length ?? 0,
-                    shipmentCount: o.shipments?.length || 0,
-                    // Enhanced order header data from list page
-                    subtotal: o.subtotal,
-                    shipping: o.shipping,
-                    tax: o.tax,
-                    vat: o.vat,
-                    promotion: o.promotion,
-                    grandTotal: o.grandTotal,
-                    // Shipping address
-                    shippingAddress: o.shippingAddress,
-                    // Payment method from list page
-                    paymentMethod: o.paymentMethod,
-                    // Recipient (simple name)
-                    recipient:
-                      typeof o.recipient === "object"
-                        ? o.recipient
-                        : { name: o.recipient },
-                    // Payments from detail/invoice
-                    payments: o.payments,
-                    // Include items when extracted
-                    items: o.items?.map((i) => ({
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "get_amazon_order_details": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const orderId = args?.order_id as string;
+          const includeShipments = args?.include_shipments as
+            | boolean
+            | undefined;
+          const fetchTrackingNumbers = args?.fetch_tracking_numbers as
+            | boolean
+            | undefined;
+          const includeTransactions = args?.include_transactions as
+            | boolean
+            | undefined;
+
+          // Use the same fetchOrders logic that works for get_amazon_orders
+          const result = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            orderId, // This triggers single-order mode
+            includeItems: true,
+            includeShipments: includeShipments ?? true,
+            fetchTrackingNumbers: fetchTrackingNumbers ?? false,
+            includeTransactions: includeTransactions ?? false,
+          });
+
+          const order = result.orders[0];
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: result.errors.length > 0 ? "error" : "success",
+                    params: {
+                      orderId,
+                      region,
+                      includeShipments,
+                      fetchTrackingNumbers,
+                      includeTransactions,
+                    },
+                    order: order
+                      ? {
+                          id: order.id,
+                          date: order.date?.toISOString(),
+                          total: order.total,
+                          shipping: order.shipping,
+                          tax: order.tax,
+                          recipient: order.recipient,
+                          payments: order.payments,
+                          itemCount: order.items?.length || 0,
+                          shipmentCount: order.shipments?.length || 0,
+                        }
+                      : null,
+                    items: result.items.map((i) => ({
                       name: i.name,
                       asin: i.asin,
                       quantity: i.quantity,
@@ -727,8 +897,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                       seller: i.seller?.name,
                       subscriptionFrequency: i.subscriptionFrequency,
                     })),
-                    // Include shipments when extracted
-                    shipments: o.shipments?.map((s) => ({
+                    shipments: result.shipments.map((s) => ({
                       shipmentId: s.shipmentId,
                       status: s.status,
                       delivered: s.delivered,
@@ -737,703 +906,643 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                       trackingLink: s.trackingLink,
                       itemCount: s.items?.length || 0,
                     })),
-                  })),
-                  itemCount: result.items.length,
-                  shipmentCount: result.shipments.length,
-                  errors: result.errors,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "get_amazon_order_details": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const orderId = args?.order_id as string;
-        const includeShipments = args?.include_shipments as boolean | undefined;
-        const fetchTrackingNumbers = args?.fetch_tracking_numbers as
-          | boolean
-          | undefined;
-        const includeTransactions = args?.include_transactions as
-          | boolean
-          | undefined;
-
-        // Use the same fetchOrders logic that works for get_amazon_orders
-        const result = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          orderId, // This triggers single-order mode
-          includeItems: true,
-          includeShipments: includeShipments ?? true,
-          fetchTrackingNumbers: fetchTrackingNumbers ?? false,
-          includeTransactions: includeTransactions ?? false,
-        });
-
-        const order = result.orders[0];
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: result.errors.length > 0 ? "error" : "success",
-                  params: {
-                    orderId,
-                    region,
-                    includeShipments,
-                    fetchTrackingNumbers,
-                    includeTransactions,
+                    transactions: result.transactions.map((t) => ({
+                      date: t.date.toISOString(),
+                      amount: t.amount,
+                      vendor: t.vendor,
+                      cardInfo: t.cardInfo,
+                    })),
+                    errors: result.errors,
                   },
-                  order: order
-                    ? {
-                        id: order.id,
-                        date: order.date?.toISOString(),
-                        total: order.total,
-                        shipping: order.shipping,
-                        tax: order.tax,
-                        recipient: order.recipient,
-                        payments: order.payments,
-                        itemCount: order.items?.length || 0,
-                        shipmentCount: order.shipments?.length || 0,
-                      }
-                    : null,
-                  items: result.items.map((i) => ({
-                    name: i.name,
-                    asin: i.asin,
-                    quantity: i.quantity,
-                    unitPrice: i.unitPrice,
-                    condition: i.condition,
-                    seller: i.seller?.name,
-                    subscriptionFrequency: i.subscriptionFrequency,
-                  })),
-                  shipments: result.shipments.map((s) => ({
-                    shipmentId: s.shipmentId,
-                    status: s.status,
-                    delivered: s.delivered,
-                    trackingId: s.trackingId,
-                    carrier: s.carrier,
-                    trackingLink: s.trackingLink,
-                    itemCount: s.items?.length || 0,
-                  })),
-                  transactions: result.transactions.map((t) => ({
-                    date: t.date.toISOString(),
-                    amount: t.amount,
-                    vendor: t.vendor,
-                    cardInfo: t.cardInfo,
-                  })),
-                  errors: result.errors,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "export_amazon_orders_csv": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const year = args?.year as number | undefined;
-        const startDate = args?.start_date as string | undefined;
-        const endDate = args?.end_date as string | undefined;
-        const maxOrders = args?.max_orders as number | undefined;
-        const outputPath = getOutputPath(
-          args?.output_path as string | undefined,
-          "orders",
-          region,
-          { year, startDate, endDate },
-        );
-
-        const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          year,
-          startDate,
-          endDate,
-          includeItems: false,
-          includeShipments: false,
-          maxOrders,
-        });
-
-        // Calculate time estimate for informational purposes
-        const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
-          includeItems: false,
-          includeShipments: false,
-        });
-
-        const exportResult = await exportOrdersCSV(
-          fetchResult.orders,
-          outputPath,
-        );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: exportResult.success ? "success" : "error",
-                  params: {
-                    region,
-                    year,
-                    startDate,
-                    endDate,
-                    maxOrders,
-                    outputPath,
-                  },
-                  filePath: exportResult.filePath,
-                  rowCount: exportResult.rowCount,
-                  error: exportResult.error,
-                  fetchErrors: fetchResult.errors,
-                  // Include timing info for transparency
-                  timing: {
-                    orderCount: fetchResult.orders.length,
-                    estimate: timeEstimate.formattedEstimate,
-                    warnings: timeEstimate.warnings,
-                    recommendations: timeEstimate.recommendations,
-                  },
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "export_amazon_items_csv": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const year = args?.year as number | undefined;
-        const startDate = args?.start_date as string | undefined;
-        const endDate = args?.end_date as string | undefined;
-        const maxOrders = args?.max_orders as number | undefined;
-        const outputPath = getOutputPath(
-          args?.output_path as string | undefined,
-          "items",
-          region,
-          { year, startDate, endDate },
-        );
-
-        // Pre-estimate time for items extraction (slower due to invoice/detail page visits)
-        const preEstimate = estimateExtractionTime(maxOrders || 100, {
-          includeItems: true,
-          includeShipments: false,
-          useInvoice: true,
-        });
-
-        // Warn if this might take a while
-        if (preEstimate.warnings.length > 0) {
-          console.error(
-            `[export-items] Time estimate: ${preEstimate.formattedEstimate}`,
-          );
-          console.error(
-            `[export-items] Warnings: ${preEstimate.warnings.join(", ")}`,
-          );
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
         }
 
-        const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          year,
-          startDate,
-          endDate,
-          includeItems: true,
-          includeShipments: false,
-          maxOrders,
-        });
+        case "export_amazon_orders_csv": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
 
-        // Calculate actual time estimate based on orders found
-        const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
-          includeItems: true,
-          includeShipments: false,
-          useInvoice: true,
-        });
+          const currentPage = await getPage();
+          const year = args?.year as number | undefined;
+          const startDate = args?.start_date as string | undefined;
+          const endDate = args?.end_date as string | undefined;
+          const maxOrders = args?.max_orders as number | undefined;
+          const outputPath = getOutputPath(
+            args?.output_path as string | undefined,
+            "orders",
+            region,
+            { year, startDate, endDate },
+          );
 
-        const exportResult = await exportItemsCSV(
-          fetchResult.items,
-          outputPath,
-        );
+          const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            year,
+            startDate,
+            endDate,
+            includeItems: false,
+            includeShipments: false,
+            maxOrders,
+          });
 
-        return {
-          content: [
+          // Calculate time estimate for informational purposes
+          const timeEstimate = estimateExtractionTime(
+            fetchResult.orders.length,
             {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: exportResult.success ? "success" : "error",
-                  params: {
-                    region,
-                    year,
-                    startDate,
-                    endDate,
-                    maxOrders,
-                    outputPath,
-                  },
-                  filePath: exportResult.filePath,
-                  rowCount: exportResult.rowCount,
-                  error: exportResult.error,
-                  fetchErrors: fetchResult.errors,
-                  timing: {
-                    orderCount: fetchResult.orders.length,
-                    itemCount: fetchResult.items.length,
-                    estimate: timeEstimate.formattedEstimate,
-                    warnings: timeEstimate.warnings,
-                    recommendations: timeEstimate.recommendations,
-                  },
-                },
-                null,
-                2,
-              ),
+              includeItems: false,
+              includeShipments: false,
             },
-          ],
-        };
-      }
+          );
 
-      case "export_amazon_shipments_csv": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
+          const exportResult = await exportOrdersCSV(
+            fetchResult.orders,
+            outputPath,
+          );
 
-        const currentPage = await getPage();
-        const year = args?.year as number | undefined;
-        const startDate = args?.start_date as string | undefined;
-        const endDate = args?.end_date as string | undefined;
-        const maxOrders = args?.max_orders as number | undefined;
-        const fetchTrackingNumbers = args?.fetch_tracking_numbers as
-          | boolean
-          | undefined;
-        const outputPath = getOutputPath(
-          args?.output_path as string | undefined,
-          "shipments",
-          region,
-          { year, startDate, endDate },
-        );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: exportResult.success ? "success" : "error",
+                    params: {
+                      region,
+                      year,
+                      startDate,
+                      endDate,
+                      maxOrders,
+                      outputPath,
+                    },
+                    filePath: exportResult.filePath,
+                    rowCount: exportResult.rowCount,
+                    error: exportResult.error,
+                    fetchErrors: fetchResult.errors,
+                    // Include timing info for transparency
+                    timing: {
+                      orderCount: fetchResult.orders.length,
+                      estimate: timeEstimate.formattedEstimate,
+                      warnings: timeEstimate.warnings,
+                      recommendations: timeEstimate.recommendations,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
 
-        const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          year,
-          startDate,
-          endDate,
-          includeItems: false,
-          includeShipments: true,
-          fetchTrackingNumbers: fetchTrackingNumbers ?? false,
-          maxOrders,
-        });
+        case "export_amazon_items_csv": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
 
-        const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
-          includeItems: false,
-          includeShipments: true,
-        });
+          const currentPage = await getPage();
+          const year = args?.year as number | undefined;
+          const startDate = args?.start_date as string | undefined;
+          const endDate = args?.end_date as string | undefined;
+          const maxOrders = args?.max_orders as number | undefined;
+          const outputPath = getOutputPath(
+            args?.output_path as string | undefined,
+            "items",
+            region,
+            { year, startDate, endDate },
+          );
 
-        const exportResult = await exportShipmentsCSV(
-          fetchResult.shipments,
-          outputPath,
-        );
+          // Pre-estimate time for items extraction (slower due to invoice/detail page visits)
+          const preEstimate = estimateExtractionTime(maxOrders || 100, {
+            includeItems: true,
+            includeShipments: false,
+            useInvoice: true,
+          });
 
-        return {
-          content: [
+          // Warn if this might take a while
+          if (preEstimate.warnings.length > 0) {
+            console.error(
+              `[export-items] Time estimate: ${preEstimate.formattedEstimate}`,
+            );
+            console.error(
+              `[export-items] Warnings: ${preEstimate.warnings.join(", ")}`,
+            );
+          }
+
+          const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            year,
+            startDate,
+            endDate,
+            includeItems: true,
+            includeShipments: false,
+            maxOrders,
+          });
+
+          // Calculate actual time estimate based on orders found
+          const timeEstimate = estimateExtractionTime(
+            fetchResult.orders.length,
             {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: exportResult.success ? "success" : "error",
-                  params: {
-                    region,
-                    year,
-                    startDate,
-                    endDate,
-                    maxOrders,
-                    fetchTrackingNumbers,
-                    outputPath,
-                  },
-                  filePath: exportResult.filePath,
-                  rowCount: exportResult.rowCount,
-                  error: exportResult.error,
-                  fetchErrors: fetchResult.errors,
-                  timing: {
-                    orderCount: fetchResult.orders.length,
-                    shipmentCount: fetchResult.shipments.length,
-                    estimate: timeEstimate.formattedEstimate,
-                    warnings: timeEstimate.warnings,
-                    recommendations: timeEstimate.recommendations,
-                  },
-                },
-                null,
-                2,
-              ),
+              includeItems: true,
+              includeShipments: false,
+              useInvoice: true,
             },
-          ],
-        };
-      }
+          );
 
-      case "export_amazon_transactions_csv": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
+          const exportResult = await exportItemsCSV(
+            fetchResult.items,
+            outputPath,
+          );
 
-        const currentPage = await getPage();
-        const year = args?.year as number | undefined;
-        const startDate = args?.start_date as string | undefined;
-        const endDate = args?.end_date as string | undefined;
-        const maxOrders = args?.max_orders as number | undefined;
-        const outputPath = getOutputPath(
-          args?.output_path as string | undefined,
-          "transactions",
-          region,
-          { year, startDate, endDate },
-        );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: exportResult.success ? "success" : "error",
+                    params: {
+                      region,
+                      year,
+                      startDate,
+                      endDate,
+                      maxOrders,
+                      outputPath,
+                    },
+                    filePath: exportResult.filePath,
+                    rowCount: exportResult.rowCount,
+                    error: exportResult.error,
+                    fetchErrors: fetchResult.errors,
+                    timing: {
+                      orderCount: fetchResult.orders.length,
+                      itemCount: fetchResult.items.length,
+                      estimate: timeEstimate.formattedEstimate,
+                      warnings: timeEstimate.warnings,
+                      recommendations: timeEstimate.recommendations,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
 
-        const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
-          region,
-          year,
-          startDate,
-          endDate,
-          includeItems: false,
-          includeShipments: false,
-          includeTransactions: true,
-          maxOrders,
-        });
+        case "export_amazon_shipments_csv": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
 
-        const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
-          includeItems: false,
-          includeShipments: false,
-        });
+          const currentPage = await getPage();
+          const year = args?.year as number | undefined;
+          const startDate = args?.start_date as string | undefined;
+          const endDate = args?.end_date as string | undefined;
+          const maxOrders = args?.max_orders as number | undefined;
+          const fetchTrackingNumbers = args?.fetch_tracking_numbers as
+            | boolean
+            | undefined;
+          const outputPath = getOutputPath(
+            args?.output_path as string | undefined,
+            "shipments",
+            region,
+            { year, startDate, endDate },
+          );
 
-        const exportResult = await exportTransactionsCSV(
-          fetchResult.transactions,
-          outputPath,
-        );
+          const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            year,
+            startDate,
+            endDate,
+            includeItems: false,
+            includeShipments: true,
+            fetchTrackingNumbers: fetchTrackingNumbers ?? false,
+            maxOrders,
+          });
 
-        return {
-          content: [
+          const timeEstimate = estimateExtractionTime(
+            fetchResult.orders.length,
             {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: exportResult.success ? "success" : "error",
-                  params: {
-                    region,
-                    year,
-                    startDate,
-                    endDate,
-                    maxOrders,
-                    outputPath,
-                  },
-                  filePath: exportResult.filePath,
-                  rowCount: exportResult.rowCount,
-                  error: exportResult.error,
-                  fetchErrors: fetchResult.errors,
-                  timing: {
-                    orderCount: fetchResult.orders.length,
-                    transactionCount: fetchResult.transactions.length,
-                    estimate: timeEstimate.formattedEstimate,
-                    warnings: timeEstimate.warnings,
-                    recommendations: timeEstimate.recommendations,
-                  },
-                },
-                null,
-                2,
-              ),
+              includeItems: false,
+              includeShipments: true,
             },
-          ],
-        };
+          );
+
+          const exportResult = await exportShipmentsCSV(
+            fetchResult.shipments,
+            outputPath,
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: exportResult.success ? "success" : "error",
+                    params: {
+                      region,
+                      year,
+                      startDate,
+                      endDate,
+                      maxOrders,
+                      fetchTrackingNumbers,
+                      outputPath,
+                    },
+                    filePath: exportResult.filePath,
+                    rowCount: exportResult.rowCount,
+                    error: exportResult.error,
+                    fetchErrors: fetchResult.errors,
+                    timing: {
+                      orderCount: fetchResult.orders.length,
+                      shipmentCount: fetchResult.shipments.length,
+                      estimate: timeEstimate.formattedEstimate,
+                      warnings: timeEstimate.warnings,
+                      recommendations: timeEstimate.recommendations,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "export_amazon_transactions_csv": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const year = args?.year as number | undefined;
+          const startDate = args?.start_date as string | undefined;
+          const endDate = args?.end_date as string | undefined;
+          const maxOrders = args?.max_orders as number | undefined;
+          const outputPath = getOutputPath(
+            args?.output_path as string | undefined,
+            "transactions",
+            region,
+            { year, startDate, endDate },
+          );
+
+          const fetchResult = await fetchOrders(currentPage, amazonPlugin, {
+            region,
+            year,
+            startDate,
+            endDate,
+            includeItems: false,
+            includeShipments: false,
+            includeTransactions: true,
+            maxOrders,
+          });
+
+          const timeEstimate = estimateExtractionTime(
+            fetchResult.orders.length,
+            {
+              includeItems: false,
+              includeShipments: false,
+            },
+          );
+
+          const exportResult = await exportTransactionsCSV(
+            fetchResult.transactions,
+            outputPath,
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: exportResult.success ? "success" : "error",
+                    params: {
+                      region,
+                      year,
+                      startDate,
+                      endDate,
+                      maxOrders,
+                      outputPath,
+                    },
+                    filePath: exportResult.filePath,
+                    rowCount: exportResult.rowCount,
+                    error: exportResult.error,
+                    fetchErrors: fetchResult.errors,
+                    timing: {
+                      orderCount: fetchResult.orders.length,
+                      transactionCount: fetchResult.transactions.length,
+                      estimate: timeEstimate.formattedEstimate,
+                      warnings: timeEstimate.warnings,
+                      recommendations: timeEstimate.recommendations,
+                    },
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "get_amazon_transactions": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const progressToken = request.params._meta?.progressToken;
+          const startDate = args?.start_date as string | undefined;
+          const endDate = args?.end_date as string | undefined;
+          const maxScrolls = args?.max_scrolls as number | undefined;
+
+          const transactions = await extractTransactionsFromPage(
+            currentPage,
+            region,
+            {
+              startDate: startDate ? new Date(startDate) : undefined,
+              endDate: endDate ? new Date(endDate) : undefined,
+              maxScrolls,
+              onProgress: async (message, count) => {
+                await sendProgress(progressToken, count, 0, message);
+              },
+            },
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: "success",
+                    params: {
+                      region,
+                      startDate,
+                      endDate,
+                      maxScrolls,
+                    },
+                    transactionCount: transactions.length,
+                    transactions: transactions.map((t) => ({
+                      date: t.date.toISOString(),
+                      orderIds: t.orderIds,
+                      amount: t.amount,
+                      cardInfo: t.cardInfo,
+                      vendor: t.vendor,
+                    })),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "get_amazon_gift_card_balance": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const maxPages = (args?.max_pages as number) ?? 10;
+          const fetchAllPages = (args?.fetch_all_pages as boolean) ?? true;
+
+          const giftCardData = await extractGiftCardData(currentPage, region, {
+            maxPages,
+            fetchAllPages,
+          });
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: "success",
+                    params: {
+                      region,
+                      maxPages,
+                      fetchAllPages,
+                    },
+                    balance: giftCardData.balance.balance,
+                    lastUpdated: giftCardData.balance.lastUpdated.toISOString(),
+                    transactionCount: giftCardData.transactions.length,
+                    transactions: giftCardData.transactions.map((t) => ({
+                      date: t.date.toISOString(),
+                      description: t.description,
+                      amount: t.amount,
+                      closingBalance: t.closingBalance,
+                      type: t.type,
+                      orderId: t.orderId,
+                      claimCode: t.claimCode,
+                      serialNumber: t.serialNumber,
+                    })),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "export_amazon_gift_cards_csv": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const outputPath = args?.output_path as string | undefined;
+          const maxPages = (args?.max_pages as number) ?? 10;
+
+          // Extract gift card transactions
+          const giftCardData = await extractGiftCardData(currentPage, region, {
+            maxPages,
+            fetchAllPages: true,
+          });
+
+          // Convert to CSV format using shared helper
+          const csvData = formatGiftCardDataForCSV(giftCardData);
+
+          // Generate output path
+          const today = new Date().toISOString().split("T")[0];
+          const finalPath = getOutputPath(outputPath, "gift-cards", region, {
+            endDate: today,
+          });
+
+          // Export to CSV
+          const exportResult = await exportGiftCardTransactionsCSV(
+            csvData,
+            finalPath,
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: exportResult.success ? "success" : "error",
+                    params: {
+                      region,
+                      maxPages,
+                    },
+                    balance: giftCardData.balance.balance,
+                    transactionCount: giftCardData.transactions.length,
+                    filePath: exportResult.filePath,
+                    rowCount: exportResult.rowCount,
+                    error: exportResult.error,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "get_amazon_gift_card_transactions": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const maxPages = (args?.max_pages as number) ?? 10;
+
+          // Extract gift card transactions
+          const giftCardData = await extractGiftCardData(currentPage, region, {
+            maxPages,
+            fetchAllPages: true,
+          });
+
+          // Convert to export format using shared helper
+          const exportData = formatGiftCardDataForExport(giftCardData);
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: "success",
+                    params: {
+                      region,
+                      maxPages,
+                    },
+                    ...exportData,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        case "check_amazon_auth_status": {
+          const regionParam = args?.region as string | undefined;
+          const regionError = validateRegion(regionParam, args);
+          if (regionError) return regionError;
+          const region = regionParam!;
+
+          const currentPage = await getPage();
+          const authStatus = await amazonPlugin.checkAuthStatus(
+            currentPage,
+            region,
+          );
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: authStatus.authenticated ? "success" : "error",
+                    params: {
+                      region,
+                    },
+                    authenticated: authStatus.authenticated,
+                    username: authStatus.username,
+                    message: authStatus.message,
+                    loginUrl: authStatus.authenticated
+                      ? undefined
+                      : amazonPlugin.getLoginUrl(region),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        default:
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  error: `Unknown tool: ${name}`,
+                }),
+              },
+            ],
+            isError: true,
+          };
       }
-
-      case "get_amazon_transactions": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const progressToken = request.params._meta?.progressToken;
-        const startDate = args?.start_date as string | undefined;
-        const endDate = args?.end_date as string | undefined;
-        const maxScrolls = args?.max_scrolls as number | undefined;
-
-        const transactions = await extractTransactionsFromPage(
-          currentPage,
-          region,
+    } catch (error) {
+      return {
+        content: [
           {
-            startDate: startDate ? new Date(startDate) : undefined,
-            endDate: endDate ? new Date(endDate) : undefined,
-            maxScrolls,
-            onProgress: async (message, count) => {
-              await sendProgress(progressToken, count, 0, message);
-            },
+            type: "text",
+            text: JSON.stringify({
+              error: String(error),
+            }),
           },
-        );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: "success",
-                  params: {
-                    region,
-                    startDate,
-                    endDate,
-                    maxScrolls,
-                  },
-                  transactionCount: transactions.length,
-                  transactions: transactions.map((t) => ({
-                    date: t.date.toISOString(),
-                    orderIds: t.orderIds,
-                    amount: t.amount,
-                    cardInfo: t.cardInfo,
-                    vendor: t.vendor,
-                  })),
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "get_amazon_gift_card_balance": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const maxPages = (args?.max_pages as number) ?? 10;
-        const fetchAllPages = (args?.fetch_all_pages as boolean) ?? true;
-
-        const giftCardData = await extractGiftCardData(currentPage, region, {
-          maxPages,
-          fetchAllPages,
-        });
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: "success",
-                  params: {
-                    region,
-                    maxPages,
-                    fetchAllPages,
-                  },
-                  balance: giftCardData.balance.balance,
-                  lastUpdated: giftCardData.balance.lastUpdated.toISOString(),
-                  transactionCount: giftCardData.transactions.length,
-                  transactions: giftCardData.transactions.map((t) => ({
-                    date: t.date.toISOString(),
-                    description: t.description,
-                    amount: t.amount,
-                    closingBalance: t.closingBalance,
-                    type: t.type,
-                    orderId: t.orderId,
-                    claimCode: t.claimCode,
-                    serialNumber: t.serialNumber,
-                  })),
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "export_amazon_gift_cards_csv": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const outputPath = args?.output_path as string | undefined;
-        const maxPages = (args?.max_pages as number) ?? 10;
-
-        // Extract gift card transactions
-        const giftCardData = await extractGiftCardData(currentPage, region, {
-          maxPages,
-          fetchAllPages: true,
-        });
-
-        // Convert to CSV format using shared helper
-        const csvData = formatGiftCardDataForCSV(giftCardData);
-
-        // Generate output path
-        const today = new Date().toISOString().split("T")[0];
-        const finalPath = getOutputPath(outputPath, "gift-cards", region, {
-          endDate: today,
-        });
-
-        // Export to CSV
-        const exportResult = await exportGiftCardTransactionsCSV(
-          csvData,
-          finalPath,
-        );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: exportResult.success ? "success" : "error",
-                  params: {
-                    region,
-                    maxPages,
-                  },
-                  balance: giftCardData.balance.balance,
-                  transactionCount: giftCardData.transactions.length,
-                  filePath: exportResult.filePath,
-                  rowCount: exportResult.rowCount,
-                  error: exportResult.error,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "get_amazon_gift_card_transactions": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const maxPages = (args?.max_pages as number) ?? 10;
-
-        // Extract gift card transactions
-        const giftCardData = await extractGiftCardData(currentPage, region, {
-          maxPages,
-          fetchAllPages: true,
-        });
-
-        // Convert to export format using shared helper
-        const exportData = formatGiftCardDataForExport(giftCardData);
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: "success",
-                  params: {
-                    region,
-                    maxPages,
-                  },
-                  ...exportData,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      case "check_amazon_auth_status": {
-        const regionParam = args?.region as string | undefined;
-        const regionError = validateRegion(regionParam, args);
-        if (regionError) return regionError;
-        const region = regionParam!;
-
-        const currentPage = await getPage();
-        const authStatus = await amazonPlugin.checkAuthStatus(
-          currentPage,
-          region,
-        );
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  status: authStatus.authenticated ? "success" : "error",
-                  params: {
-                    region,
-                  },
-                  authenticated: authStatus.authenticated,
-                  username: authStatus.username,
-                  message: authStatus.message,
-                  loginUrl: authStatus.authenticated
-                    ? undefined
-                    : amazonPlugin.getLoginUrl(region),
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-
-      default:
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                error: `Unknown tool: ${name}`,
-              }),
-            },
-          ],
-          isError: true,
-        };
+        ],
+        isError: true,
+      };
     }
-  } catch (error) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            error: String(error),
-          }),
-        },
-      ],
-      isError: true,
-    };
-  }
-});
+  }),
+);
 
-// Cleanup on exit
-process.on("SIGINT", async () => {
-  if (browserContext) {
-    await browserContext.close();
+// Cleanup on exit.
+//
+// Closing the context is what flushes cookies to the persistent profile, so a
+// failure here costs the login session. Never let it block the exit, and never
+// let an already-dead browser turn shutdown into a hang.
+async function shutdown(signal: string): Promise<void> {
+  const context = browserContext;
+  discardBrowser();
+  if (context) {
+    try {
+      await context.close();
+    } catch (error) {
+      console.error(
+        `[browser] ${signal}: context close failed: ${String(error)}`,
+      );
+    }
   }
   process.exit(0);
+}
+
+process.on("SIGINT", () => {
+  void shutdown("SIGINT");
 });
 
-process.on("SIGTERM", async () => {
-  if (browserContext) {
-    await browserContext.close();
-  }
-  process.exit(0);
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM");
 });
 
 // Main entry point
