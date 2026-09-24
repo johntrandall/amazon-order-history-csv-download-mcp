@@ -3,7 +3,7 @@
  * Includes strategy pattern for handling Amazon's changing DOM structure.
  */
 
-import { Page, Locator } from 'playwright';
+import { Page, Locator } from "playwright";
 
 /**
  * Execute an XPath query and return the first matching element's text content.
@@ -11,7 +11,7 @@ import { Page, Locator } from 'playwright';
 export async function getTextByXPath(
   page: Page,
   xpath: string,
-  defaultValue = ''
+  defaultValue = "",
 ): Promise<string> {
   try {
     const element = page.locator(`xpath=${xpath}`).first();
@@ -28,10 +28,10 @@ export async function getTextByXPath(
 export async function getTextByXPaths(
   page: Page,
   xpaths: string[],
-  defaultValue = ''
+  defaultValue = "",
 ): Promise<string> {
   for (const xpath of xpaths) {
-    const result = await getTextByXPath(page, xpath, '');
+    const result = await getTextByXPath(page, xpath, "");
     if (result) {
       return result;
     }
@@ -44,7 +44,7 @@ export async function getTextByXPaths(
  */
 export async function getElementsByXPath(
   page: Page,
-  xpath: string
+  xpath: string,
 ): Promise<Locator[]> {
   const locator = page.locator(`xpath=${xpath}`);
   const count = await locator.count();
@@ -62,14 +62,14 @@ export async function extractByRegex(
   page: Page,
   xpaths: string[],
   pattern: RegExp | null,
-  defaultValue: string
+  defaultValue: string,
 ): Promise<string> {
-  const text = await getTextByXPaths(page, xpaths, '');
-  
+  const text = await getTextByXPaths(page, xpaths, "");
+
   if (!text) {
     return defaultValue;
   }
-  
+
   if (pattern) {
     const match = text.match(pattern);
     if (match && match[1]) {
@@ -80,7 +80,7 @@ export async function extractByRegex(
     }
     return defaultValue;
   }
-  
+
   return text;
 }
 
@@ -91,7 +91,7 @@ export async function getAttributeByXPath(
   page: Page,
   xpath: string,
   attribute: string,
-  defaultValue = ''
+  defaultValue = "",
 ): Promise<string> {
   try {
     const element = page.locator(`xpath=${xpath}`).first();
@@ -112,14 +112,14 @@ export type ExtractionStrategy<T> = () => Promise<T | null>;
  */
 export async function firstMatchingStrategy<T>(
   strategies: ExtractionStrategy<T>[],
-  defaultValue: T
+  defaultValue: T,
 ): Promise<T> {
   for (const strategy of strategies) {
     try {
       const result = await strategy();
       if (result !== null && result !== undefined) {
         // For strings, also check if non-empty
-        if (typeof result === 'string' && result.trim() === '') {
+        if (typeof result === "string" && result.trim() === "") {
           continue;
         }
         // For arrays, check if non-empty
@@ -149,10 +149,10 @@ export function moneyRegex(): RegExp {
 export async function waitForAnySelector(
   page: Page,
   selectors: string[],
-  timeout = 3000
+  timeout = 3000,
 ): Promise<string | null> {
   const startTime = Date.now();
-  
+
   while (Date.now() - startTime < timeout) {
     for (const selector of selectors) {
       try {
@@ -164,8 +164,8 @@ export async function waitForAnySelector(
         // Selector not found, continue
       }
     }
-    await page.waitForTimeout(50);  // Reduced from 100ms
+    await page.waitForTimeout(50); // Reduced from 100ms
   }
-  
+
   return null;
 }

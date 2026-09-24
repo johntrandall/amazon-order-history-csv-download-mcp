@@ -3,12 +3,12 @@
  * Handles persistent sessions, cookie storage, and authentication state.
  */
 
-import { chromium, Browser, BrowserContext, Page } from 'playwright';
-import * as fs from 'fs';
-import * as path from 'path';
+import { chromium, Browser, BrowserContext, Page } from "playwright";
+import * as fs from "fs";
+import * as path from "path";
 
-const DEFAULT_USER_DATA_DIR = path.join(process.cwd(), '.browser-data');
-const COOKIES_FILE = 'cookies.json';
+const DEFAULT_USER_DATA_DIR = path.join(process.cwd(), ".browser-data");
+const COOKIES_FILE = "cookies.json";
 
 export interface SessionOptions {
   headless?: boolean;
@@ -67,9 +67,10 @@ export class BrowserSession {
 
     // Create context with stored state if available
     const storageStatePath = path.join(this.options.userDataDir, COOKIES_FILE);
-    const contextOptions: Parameters<Browser['newContext']>[0] = {
+    const contextOptions: Parameters<Browser["newContext"]>[0] = {
       viewport: { width: 1280, height: 720 },
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      userAgent:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     };
 
     if (fs.existsSync(storageStatePath)) {
@@ -112,7 +113,10 @@ export class BrowserSession {
   /**
    * Navigate to a URL.
    */
-  async navigateTo(url: string, waitUntil: 'load' | 'domcontentloaded' | 'networkidle' = 'networkidle'): Promise<void> {
+  async navigateTo(
+    url: string,
+    waitUntil: "load" | "domcontentloaded" | "networkidle" = "networkidle",
+  ): Promise<void> {
     const page = await this.getPage();
     await page.goto(url, { waitUntil });
   }
@@ -122,7 +126,7 @@ export class BrowserSession {
    */
   async waitForNavigation(): Promise<void> {
     const page = await this.getPage();
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState("networkidle");
   }
 
   /**
@@ -140,7 +144,7 @@ export class BrowserSession {
   async isOnLoginPage(): Promise<boolean> {
     const page = await this.getPage();
     const url = page.url();
-    return url.includes('/ap/signin') || url.includes('/ap/cvf');
+    return url.includes("/ap/signin") || url.includes("/ap/cvf");
   }
 
   /**

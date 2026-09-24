@@ -1,5 +1,5 @@
-import { Money } from './money';
-import { OrderHeader } from './order';
+import { Money } from "./money";
+import { OrderHeader } from "./order";
 
 /**
  * Individual item from an order.
@@ -14,7 +14,7 @@ export interface Item {
   description?: string;
   category?: string;
   imageUrl?: string;
-  condition?: string;  // "New", "Used - Very Good", etc.
+  condition?: string; // "New", "Used - Very Good", etc.
 
   // Quantity and pricing
   quantity: number;
@@ -31,12 +31,12 @@ export interface Item {
   seller?: {
     name: string;
     id?: string;
-    soldBy?: string;       // "Sold by" value
-    suppliedBy?: string;   // "Supplied by" / "Fulfilled by" value
+    soldBy?: string; // "Sold by" value
+    suppliedBy?: string; // "Supplied by" / "Fulfilled by" value
   };
 
   // Subscribe & Save info
-  subscriptionFrequency?: string;  // e.g., "Every 1 month"
+  subscriptionFrequency?: string; // e.g., "Every 1 month"
 
   // Platform-specific data
   platformData: Record<string, unknown>;
@@ -47,7 +47,7 @@ export interface Item {
  */
 export interface EnrichedItem extends Item {
   shipmentId?: string;
-  deliveryStatus?: 'delivered' | 'in_transit' | 'pending' | 'unknown';
+  deliveryStatus?: "delivered" | "in_transit" | "pending" | "unknown";
   trackingId?: string;
   trackingLink?: string;
 }

@@ -1,7 +1,7 @@
-import { Page } from 'playwright';
-import { OrderHeader, OrderDetails } from './order';
-import { Item } from './item';
-import { Shipment } from './shipment';
+import { Page } from "playwright";
+import { OrderHeader, OrderDetails } from "./order";
+import { Item } from "./item";
+import { Shipment } from "./shipment";
 
 /**
  * Region configuration.
@@ -62,10 +62,7 @@ export interface IPlatformPlugin {
   getExpectedOrderCount(page: Page): Promise<number>;
 
   // Extraction from order detail page
-  extractOrderDetails(
-    page: Page,
-    header: OrderHeader
-  ): Promise<OrderDetails>;
+  extractOrderDetails(page: Page, header: OrderHeader): Promise<OrderDetails>;
   extractItems(page: Page, header: OrderHeader): Promise<Item[]>;
   extractShipments(page: Page, header: OrderHeader): Promise<Shipment[]>;
 
@@ -91,34 +88,43 @@ export abstract class BasePlatformPlugin implements IPlatformPlugin {
   abstract getLoginUrl(region: string): string;
   abstract getOrderListUrl(region: string, params: OrderListParams): string;
   abstract getOrderDetailUrl(orderId: string, region: string): string;
-  abstract extractOrderHeaders(page: Page, region: string): Promise<OrderHeader[]>;
+  abstract extractOrderHeaders(
+    page: Page,
+    region: string,
+  ): Promise<OrderHeader[]>;
   abstract getExpectedOrderCount(page: Page): Promise<number>;
-  abstract extractOrderDetails(page: Page, header: OrderHeader): Promise<OrderDetails>;
+  abstract extractOrderDetails(
+    page: Page,
+    header: OrderHeader,
+  ): Promise<OrderDetails>;
   abstract extractItems(page: Page, header: OrderHeader): Promise<Item[]>;
-  abstract extractShipments(page: Page, header: OrderHeader): Promise<Shipment[]>;
+  abstract extractShipments(
+    page: Page,
+    header: OrderHeader,
+  ): Promise<Shipment[]>;
 
   getRegion(regionCode: string): Region | undefined {
     return this.supportedRegions.find((r) => r.code === regionCode);
   }
 
   getDateFormat(region: string): string {
-    return this.getRegion(region)?.dateFormat || 'YYYY-MM-DD';
+    return this.getRegion(region)?.dateFormat || "YYYY-MM-DD";
   }
 
   getCurrencySymbol(region: string): string {
     const symbols: Record<string, string> = {
-      USD: '$',
-      GBP: '£',
-      EUR: '€',
-      JPY: '¥',
-      INR: '₹',
-      CAD: '$',
-      AUD: '$',
-      MXN: '$',
-      AED: 'AED',
-      SAR: 'SAR',
+      USD: "$",
+      GBP: "£",
+      EUR: "€",
+      JPY: "¥",
+      INR: "₹",
+      CAD: "$",
+      AUD: "$",
+      MXN: "$",
+      AED: "AED",
+      SAR: "SAR",
     };
-    const currency = this.getRegion(region)?.currency || 'USD';
+    const currency = this.getRegion(region)?.currency || "USD";
     return symbols[currency] || currency;
   }
 

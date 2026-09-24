@@ -1,11 +1,11 @@
 /**
  * Transaction extraction from Amazon order pages.
  * Extracts payment information, card details, and transaction history.
- * 
+ *
  * Based on AZAD patterns from:
  * - transaction0.ts: Uses transaction-date-container and transactions-line-item
  * - transaction1.ts: Component-based parsing with currency, card info, order IDs
- * 
+ *
  * Key AZAD patterns:
  * - //div[contains(@class, "transaction-date-container")] for date grouping
  * - .//div[contains(@class, "transactions-line-item")] for individual transactions
@@ -14,23 +14,28 @@
  * - Payment status: "Pending|Charged|Berechnet|Erstattet|Ausstehend"
  */
 
-import { Page } from 'playwright';
-import { Transaction } from '../../core/types/transaction';
-import { OrderHeader } from '../../core/types/order';
-import { parseMoney } from '../../core/types/money';
-import { getTextByXPath, getTextByXPaths, firstMatchingStrategy } from '../../core/utils/extraction';
-import { getRegionByCode } from '../regions';
+import { Page } from "playwright";
+import { Transaction } from "../../core/types/transaction";
+import { OrderHeader } from "../../core/types/order";
+import { parseMoney } from "../../core/types/money";
+import {
+  getTextByXPath,
+  getTextByXPaths,
+  firstMatchingStrategy,
+} from "../../core/utils/extraction";
+import { getRegionByCode } from "../regions";
 
 /**
  * Order ID regex pattern from AZAD util.ts
  * Matches: XXX-XXXXXXX-XXXXXXX (standard) or hex UUID (Amazon Fresh 2025)
  */
-const ORDER_ID_REGEX = /([A-Z0-9]{3}-\d{7}-\d{7}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+const ORDER_ID_REGEX =
+  /([A-Z0-9]{3}-\d{7}-\d{7}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 
 /**
  * Parse card information from text.
  * Examples: "Visa ending in 1234", "Mastercard ****5678"
- * 
+ *
  * AZAD patterns from transaction1.ts:
  * - BLANKED_DIGITS: /([•*]{3,4})/
  * - CARD_DIGITS: /([0-9]{3,4})/
@@ -39,9 +44,10 @@ const ORDER_ID_REGEX = /([A-Z0-9]{3}-\d{7}-\d{7}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
  */
 function parseCardInfo(text: string): { vendor: string; cardInfo: string } {
   const normalizedText = text.trim();
-  
+
   // AZAD pattern: blanked digits followed by card digits (****1234 or •••1234)
-  const azadCardPattern = /([A-Za-z][A-Za-z0-9. ]{2,49})\s*[•*]{3,4}\s*(\d{3,4})/;
+  const azadCardPattern =
+    /([A-Za-z][A-Za-z0-9. ]{2,49})\s*[•*]{3,4}\s*(\d{3,4})/;
   const azadMatch = normalizedText.match(azadCardPattern);
   if (azadMatch) {
     return {
@@ -49,7 +55,7 @@ function parseCardInfo(text: string): { vendor: string; cardInfo: string } {
       cardInfo: `****${azadMatch[2]}`,
     };
   }
-  
+
   // Common card patterns
   const cardPatterns = [
     /(\w+)\s+ending\s+in\s+(\d{4})/i,
@@ -66,7 +72,7 @@ function parseCardInfo(text: string): { vendor: string; cardInfo: string } {
       // Handle case where we only got card digits
       if (match.length === 2) {
         return {
-          vendor: 'Unknown',
+          vendor: "Unknown",
           cardInfo: `****${match[1]}`,
         };
       }
@@ -78,7 +84,13 @@ function parseCardInfo(text: string): { vendor: string; cardInfo: string } {
   }
 
   // Check for specific card types mentioned
-  const cardTypes = ['Visa', 'Mastercard', 'Amex', 'American Express', 'Discover'];
+  const cardTypes = [
+    "Visa",
+    "Mastercard",
+    "Amex",
+    "American Express",
+    "Discover",
+  ];
   for (const cardType of cardTypes) {
     if (normalizedText.toLowerCase().includes(cardType.toLowerCase())) {
       return {
@@ -89,19 +101,23 @@ function parseCardInfo(text: string): { vendor: string; cardInfo: string } {
   }
 
   // AZAD pattern: Gift card (multi-locale)
-  if (/Amazon Gift Card|Amazon-Geschenkgutschein|Carte cadeau Amazon|Buono Regalo Amazon/i.test(normalizedText)) {
-    return { vendor: 'Amazon Gift Card', cardInfo: 'Gift Card' };
-  }
-  
-  // Check for other payment methods
-  if (normalizedText.toLowerCase().includes('promotional')) {
-    return { vendor: 'Promotional Credit', cardInfo: 'Credit' };
-  }
-  if (normalizedText.toLowerCase().includes('reward')) {
-    return { vendor: 'Amazon Rewards', cardInfo: 'Rewards' };
+  if (
+    /Amazon Gift Card|Amazon-Geschenkgutschein|Carte cadeau Amazon|Buono Regalo Amazon/i.test(
+      normalizedText,
+    )
+  ) {
+    return { vendor: "Amazon Gift Card", cardInfo: "Gift Card" };
   }
 
-  return { vendor: 'Unknown', cardInfo: normalizedText || 'Unknown' };
+  // Check for other payment methods
+  if (normalizedText.toLowerCase().includes("promotional")) {
+    return { vendor: "Promotional Credit", cardInfo: "Credit" };
+  }
+  if (normalizedText.toLowerCase().includes("reward")) {
+    return { vendor: "Amazon Rewards", cardInfo: "Rewards" };
+  }
+
+  return { vendor: "Unknown", cardInfo: normalizedText || "Unknown" };
 }
 
 /**
@@ -144,28 +160,40 @@ function parseTransactionDate(text: string, fallbackDate: Date | null): Date {
 async function extractTransactionsStrategy0(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Look for payment information section - try data-component first
-  const paymentSection = await page.locator('[data-component="paymentInformation"], [data-component="viewPaymentPlanSummaryWidget"], #od-subtotals').first();
+  const paymentSection = await page
+    .locator(
+      '[data-component="paymentInformation"], [data-component="viewPaymentPlanSummaryWidget"], #od-subtotals',
+    )
+    .first();
   if (!(await paymentSection.isVisible().catch(() => false))) return null;
 
   const transactions: Transaction[] = [];
 
   // Get payment method
-  const paymentMethodText = await getTextByXPaths(page, [
-    '//*[@id="od-subtotals"]//*[contains(text(), "ending") or contains(text(), "Visa") or contains(text(), "Mastercard")]',
-    '//*[contains(@class, "payment-method")]//text()',
-    '//*[contains(text(), "Payment Method")]/..//text()',
-  ], '');
+  const paymentMethodText = await getTextByXPaths(
+    page,
+    [
+      '//*[@id="od-subtotals"]//*[contains(text(), "ending") or contains(text(), "Visa") or contains(text(), "Mastercard")]',
+      '//*[contains(@class, "payment-method")]//text()',
+      '//*[contains(text(), "Payment Method")]/..//text()',
+    ],
+    "",
+  );
 
   const { vendor, cardInfo } = parseCardInfo(paymentMethodText);
 
   // Get grand total
-  const totalText = await getTextByXPaths(page, [
-    '//*[contains(text(), "Grand Total") or contains(text(), "Order Total")]/..//*[contains(@class, "price") or contains(text(), "$") or contains(text(), "£") or contains(text(), "€")]',
-    '//*[@id="od-subtotals"]//*[contains(text(), "Total")]/..//*[contains(@class, "value")]',
-  ], '');
+  const totalText = await getTextByXPaths(
+    page,
+    [
+      '//*[contains(text(), "Grand Total") or contains(text(), "Order Total")]/..//*[contains(@class, "price") or contains(text(), "$") or contains(text(), "£") or contains(text(), "€")]',
+      '//*[@id="od-subtotals"]//*[contains(text(), "Total")]/..//*[contains(@class, "value")]',
+    ],
+    "",
+  );
 
   const amount = parseMoney(totalText, currency);
 
@@ -189,30 +217,44 @@ async function extractTransactionsStrategy0(
 async function extractTransactionsStrategy1(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Look for transaction history
-  const transactionRows = await page.locator('.transaction-row, [class*="transaction-item"]').all();
+  const transactionRows = await page
+    .locator('.transaction-row, [class*="transaction-item"]')
+    .all();
   if (transactionRows.length === 0) return null;
 
   const transactions: Transaction[] = [];
 
   for (const row of transactionRows) {
     try {
-      const text = await row.textContent().catch(() => '');
+      const text = await row.textContent().catch(() => "");
       if (!text) continue;
 
       // Extract date
-      const dateText = await row.locator('[class*="date"]').first().textContent().catch(() => '');
-      const date = parseTransactionDate(dateText || '', header.date);
+      const dateText = await row
+        .locator('[class*="date"]')
+        .first()
+        .textContent()
+        .catch(() => "");
+      const date = parseTransactionDate(dateText || "", header.date);
 
       // Extract amount
-      const amountText = await row.locator('[class*="amount"], [class*="price"]').first().textContent().catch(() => '');
-      const amount = parseMoney(amountText || '', currency);
+      const amountText = await row
+        .locator('[class*="amount"], [class*="price"]')
+        .first()
+        .textContent()
+        .catch(() => "");
+      const amount = parseMoney(amountText || "", currency);
 
       // Extract card info
-      const methodText = await row.locator('[class*="method"], [class*="card"]').first().textContent().catch(() => '');
-      const { vendor, cardInfo } = parseCardInfo(methodText || '');
+      const methodText = await row
+        .locator('[class*="method"], [class*="card"]')
+        .first()
+        .textContent()
+        .catch(() => "");
+      const { vendor, cardInfo } = parseCardInfo(methodText || "");
 
       if (amount.amount > 0) {
         transactions.push({
@@ -238,10 +280,12 @@ async function extractTransactionsStrategy1(
 async function extractTransactionsStrategy2(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Check if we're on an invoice page
-  const invoiceContainer = await page.locator('#invoice-container, .invoice-content').first();
+  const invoiceContainer = await page
+    .locator("#invoice-container, .invoice-content")
+    .first();
   if (!(await invoiceContainer.isVisible().catch(() => false))) return null;
 
   const transactions: Transaction[] = [];
@@ -250,7 +294,7 @@ async function extractTransactionsStrategy2(
   const totalText = await getTextByXPath(
     page,
     '//*[contains(text(), "Total") or contains(text(), "Amount")]/..//*[contains(@class, "price")]',
-    ''
+    "",
   );
 
   const amount = parseMoney(totalText, currency);
@@ -259,7 +303,7 @@ async function extractTransactionsStrategy2(
   const methodText = await getTextByXPath(
     page,
     '//*[contains(text(), "Payment") or contains(text(), "Card")]',
-    ''
+    "",
   );
   const { vendor, cardInfo } = parseCardInfo(methodText);
 
@@ -267,7 +311,7 @@ async function extractTransactionsStrategy2(
   const dateText = await getTextByXPath(
     page,
     '//*[contains(text(), "Invoice Date") or contains(text(), "Order Date")]',
-    ''
+    "",
   );
   const date = parseTransactionDate(dateText, header.date);
 
@@ -278,7 +322,7 @@ async function extractTransactionsStrategy2(
       vendor,
       cardInfo,
       amount,
-      platformData: { source: 'invoice' },
+      platformData: { source: "invoice" },
     });
   }
 
@@ -291,23 +335,27 @@ async function extractTransactionsStrategy2(
 async function extractTransactionsStrategy3(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Look for charges in order summary
-  const chargeElements = await page.locator('[class*="charge"], [class*="payment-line"]').all();
+  const chargeElements = await page
+    .locator('[class*="charge"], [class*="payment-line"]')
+    .all();
   if (chargeElements.length === 0) return null;
 
   const transactions: Transaction[] = [];
 
   for (const elem of chargeElements) {
     try {
-      const text = await elem.textContent().catch(() => '');
+      const text = await elem.textContent().catch(() => "");
       if (!text) continue;
 
       // Skip non-payment lines
-      if (text.toLowerCase().includes('subtotal') || 
-          text.toLowerCase().includes('shipping') ||
-          text.toLowerCase().includes('tax')) {
+      if (
+        text.toLowerCase().includes("subtotal") ||
+        text.toLowerCase().includes("shipping") ||
+        text.toLowerCase().includes("tax")
+      ) {
         continue;
       }
 
@@ -338,29 +386,35 @@ async function extractTransactionsStrategy3(
 async function extractTransactionsStrategy4(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Last resort: try to find any total amount
   const totalSelectors = [
-    '.grand-total-price',
+    ".grand-total-price",
     '[class*="order-total"]',
-    '#od-subtotals .a-text-right.a-span-last',
-    '.order-summary-total',
+    "#od-subtotals .a-text-right.a-span-last",
+    ".order-summary-total",
   ];
 
   for (const selector of totalSelectors) {
-    const totalText = await page.locator(selector).first().textContent().catch(() => '');
+    const totalText = await page
+      .locator(selector)
+      .first()
+      .textContent()
+      .catch(() => "");
     if (totalText) {
       const amount = parseMoney(totalText, currency);
       if (amount.amount > 0) {
-        return [{
-          date: header.date || new Date(),
-          orderIds: [header.orderId],
-          vendor: 'Unknown',
-          cardInfo: 'Unknown',
-          amount,
-          platformData: { source: 'total_fallback' },
-        }];
+        return [
+          {
+            date: header.date || new Date(),
+            orderIds: [header.orderId],
+            vendor: "Unknown",
+            cardInfo: "Unknown",
+            amount,
+            platformData: { source: "total_fallback" },
+          },
+        ];
       }
     }
   }
@@ -370,7 +424,7 @@ async function extractTransactionsStrategy4(
 
 /**
  * Strategy 5: AZAD transaction-date-container pattern (transaction0.ts)
- * 
+ *
  * Structure:
  * <div class="transaction-date-container">January 15, 2024</div>
  * <div> (next sibling)
@@ -384,10 +438,12 @@ async function extractTransactionsStrategy4(
 async function extractTransactionsStrategy5(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Look for transaction date containers (AZAD pattern)
-  const dateContainers = await page.locator('div[class*="transaction-date-container"]').all();
+  const dateContainers = await page
+    .locator('div[class*="transaction-date-container"]')
+    .all();
   if (dateContainers.length === 0) return null;
 
   const transactions: Transaction[] = [];
@@ -395,46 +451,56 @@ async function extractTransactionsStrategy5(
   for (const dateContainer of dateContainers) {
     try {
       // Get date from container
-      const dateText = await dateContainer.textContent().catch(() => '');
-      const date = parseTransactionDate(dateText || '', header.date);
+      const dateText = await dateContainer.textContent().catch(() => "");
+      const date = parseTransactionDate(dateText || "", header.date);
 
       // Get next sibling which contains transaction items
-      const transactionContainer = await dateContainer.locator('xpath=following-sibling::div[1]').first();
-      if (!(await transactionContainer.isVisible().catch(() => false))) continue;
+      const transactionContainer = await dateContainer
+        .locator("xpath=following-sibling::div[1]")
+        .first();
+      if (!(await transactionContainer.isVisible().catch(() => false)))
+        continue;
 
       // Find transaction line items
-      const lineItems = await transactionContainer.locator('div[class*="transactions-line-item"]').all();
-      
+      const lineItems = await transactionContainer
+        .locator('div[class*="transactions-line-item"]')
+        .all();
+
       for (const lineItem of lineItems) {
         try {
           // Get all child divs
-          const childDivs = await lineItem.locator(':scope > div').all();
+          const childDivs = await lineItem.locator(":scope > div").all();
           if (childDivs.length === 0) continue;
 
           // First div contains card info and amount
-          const cardAndAmountText = await childDivs[0].textContent().catch(() => '');
-          
+          const cardAndAmountText = await childDivs[0]
+            .textContent()
+            .catch(() => "");
+
           // Extract amount from span (AZAD pattern: second span contains amount)
-          const amountSpans = await childDivs[0].locator('span').all();
-          let amountText = '';
+          const amountSpans = await childDivs[0].locator("span").all();
+          let amountText = "";
           if (amountSpans.length >= 2) {
-            amountText = await amountSpans[1].textContent().catch(() => '') || '';
+            amountText =
+              (await amountSpans[1].textContent().catch(() => "")) || "";
           } else if (amountSpans.length === 1) {
-            amountText = await amountSpans[0].textContent().catch(() => '') || '';
+            amountText =
+              (await amountSpans[0].textContent().catch(() => "")) || "";
           } else {
-            amountText = cardAndAmountText || '';
+            amountText = cardAndAmountText || "";
           }
-          
+
           const amount = parseMoney(amountText, currency);
           if (amount.amount === 0) continue;
 
           // Extract card info (AZAD pattern: first span with ****)
-          const { vendor, cardInfo } = parseCardInfo(cardAndAmountText || '');
+          const { vendor, cardInfo } = parseCardInfo(cardAndAmountText || "");
 
           // Extract order IDs from remaining divs
           const orderIds: string[] = [];
           for (let i = 1; i < childDivs.length; i++) {
-            const divText = await childDivs[i].textContent().catch(() => '') || '';
+            const divText =
+              (await childDivs[i].textContent().catch(() => "")) || "";
             const orderIdMatches = divText.match(ORDER_ID_REGEX);
             if (orderIdMatches) {
               orderIds.push(...orderIdMatches);
@@ -444,7 +510,8 @@ async function extractTransactionsStrategy5(
           // Extract vendor from last non-order-id div
           let vendorName = vendor;
           for (let i = childDivs.length - 1; i >= 1; i--) {
-            const divText = await childDivs[i].textContent().catch(() => '') || '';
+            const divText =
+              (await childDivs[i].textContent().catch(() => "")) || "";
             if (!ORDER_ID_REGEX.test(divText) && divText.trim()) {
               vendorName = divText.trim();
               break;
@@ -457,7 +524,7 @@ async function extractTransactionsStrategy5(
             vendor: vendorName,
             cardInfo,
             amount,
-            platformData: { source: 'azad_transaction0' },
+            platformData: { source: "azad_transaction0" },
           });
         } catch {
           continue;
@@ -478,10 +545,12 @@ async function extractTransactionsStrategy5(
 async function extractTransactionsStrategy6(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // Look for transaction links (AZAD scrolling pattern)
-  const transactionLinks = await page.locator('a[data-testid="transaction-link"]').all();
+  const transactionLinks = await page
+    .locator('a[data-testid="transaction-link"]')
+    .all();
   if (transactionLinks.length === 0) return null;
 
   const transactions: Transaction[] = [];
@@ -489,17 +558,25 @@ async function extractTransactionsStrategy6(
   for (const link of transactionLinks) {
     try {
       // Get parent transaction container
-      const container = await link.locator('xpath=ancestor::div[contains(@class, "transaction") or contains(@class, "payment")]').first();
+      const container = await link
+        .locator(
+          'xpath=ancestor::div[contains(@class, "transaction") or contains(@class, "payment")]',
+        )
+        .first();
       let text = await container.textContent().catch(() => null);
       if (!text) {
-        text = await link.textContent().catch(() => '') || '';
+        text = (await link.textContent().catch(() => "")) || "";
       }
-      
+
       if (!text) continue;
 
       // Extract date
-      const dateMatch = text.match(/(\w+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+\w+\s+\d{4}|\d{4}-\d{2}-\d{2})/);
-      const date = dateMatch ? parseTransactionDate(dateMatch[0], header.date) : (header.date || new Date());
+      const dateMatch = text.match(
+        /(\w+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+\w+\s+\d{4}|\d{4}-\d{2}-\d{2})/,
+      );
+      const date = dateMatch
+        ? parseTransactionDate(dateMatch[0], header.date)
+        : header.date || new Date();
 
       // Extract amount
       const amount = parseMoney(text, currency);
@@ -510,14 +587,20 @@ async function extractTransactionsStrategy6(
 
       // Extract order IDs
       const orderIdMatches = text.match(ORDER_ID_REGEX);
-      const orderIds = orderIdMatches ? Array.from(new Set(orderIdMatches)) : [header.orderId];
+      const orderIds = orderIdMatches
+        ? Array.from(new Set(orderIdMatches))
+        : [header.orderId];
 
       // Extract vendor (AZAD pattern: last text segment that's not an order ID)
       let vendorName = vendor;
-      const textParts = text.split(/\s{2,}|\n/).filter(p => p.trim());
+      const textParts = text.split(/\s{2,}|\n/).filter((p) => p.trim());
       for (let i = textParts.length - 1; i >= 0; i--) {
         const part = textParts[i].trim();
-        if (part && !ORDER_ID_REGEX.test(part) && !part.match(/^\$|€|£|¥|[0-9.,]+$/)) {
+        if (
+          part &&
+          !ORDER_ID_REGEX.test(part) &&
+          !part.match(/^\$|€|£|¥|[0-9.,]+$/)
+        ) {
           vendorName = part;
           break;
         }
@@ -529,7 +612,7 @@ async function extractTransactionsStrategy6(
         vendor: vendorName,
         cardInfo,
         amount,
-        platformData: { source: 'azad_transaction_link' },
+        platformData: { source: "azad_transaction_link" },
       });
     } catch {
       continue;
@@ -546,45 +629,59 @@ async function extractTransactionsStrategy6(
 async function extractTransactionsStrategy7(
   page: Page,
   header: OrderHeader,
-  currency: string
+  currency: string,
 ): Promise<Transaction[] | null> {
   // AZAD payment status patterns (multi-locale)
-  const statusPatterns = ['Pending', 'Charged', 'Berechnet', 'Erstattet', 'Ausstehend', 'En attente', 'Débité'];
-  
+  const statusPatterns = [
+    "Pending",
+    "Charged",
+    "Berechnet",
+    "Erstattet",
+    "Ausstehend",
+    "En attente",
+    "Débité",
+  ];
+
   const transactions: Transaction[] = [];
-  
+
   for (const status of statusPatterns) {
-    const statusElements = await page.locator(`//*[contains(text(), "${status}")]`).all();
-    
+    const statusElements = await page
+      .locator(`//*[contains(text(), "${status}")]`)
+      .all();
+
     for (const elem of statusElements) {
       try {
         // Get parent transaction container
-        const container = await elem.locator('xpath=ancestor::div[position() <= 5]').last();
-        const text = await container.textContent().catch(() => '');
-        
+        const container = await elem
+          .locator("xpath=ancestor::div[position() <= 5]")
+          .last();
+        const text = await container.textContent().catch(() => "");
+
         if (!text) continue;
-        
+
         // Already processed this transaction?
         const amount = parseMoney(text, currency);
         if (amount.amount === 0) continue;
-        
+
         // Avoid duplicates
-        const existingAmounts = transactions.map(t => t.amount.amount);
+        const existingAmounts = transactions.map((t) => t.amount.amount);
         if (existingAmounts.includes(amount.amount)) continue;
-        
+
         const { vendor, cardInfo } = parseCardInfo(text);
-        
+
         // Extract order IDs
         const orderIdMatches = text.match(ORDER_ID_REGEX);
-        const orderIds = orderIdMatches ? Array.from(new Set(orderIdMatches)) : [header.orderId];
-        
+        const orderIds = orderIdMatches
+          ? Array.from(new Set(orderIdMatches))
+          : [header.orderId];
+
         transactions.push({
           date: header.date || new Date(),
           orderIds,
           vendor,
           cardInfo,
           amount,
-          platformData: { source: 'azad_payment_status', status },
+          platformData: { source: "azad_payment_status", status },
         });
       } catch {
         continue;
@@ -597,7 +694,7 @@ async function extractTransactionsStrategy7(
 
 /**
  * Extract transactions from an order detail page.
- * 
+ *
  * Strategy order (most specific to most general):
  * 0: Payment information section (#od-subtotals)
  * 1: Transaction history table (.transaction-row)
@@ -610,22 +707,25 @@ async function extractTransactionsStrategy7(
  */
 export async function extractTransactions(
   page: Page,
-  header: OrderHeader
+  header: OrderHeader,
 ): Promise<Transaction[]> {
   const regionConfig = getRegionByCode(header.region);
-  const currency = regionConfig?.currency || 'USD';
+  const currency = regionConfig?.currency || "USD";
 
   // Try each extraction strategy
-  const transactions = await firstMatchingStrategy<Transaction[]>([
-    () => extractTransactionsStrategy0(page, header, currency),
-    () => extractTransactionsStrategy1(page, header, currency),
-    () => extractTransactionsStrategy2(page, header, currency),
-    () => extractTransactionsStrategy3(page, header, currency),
-    () => extractTransactionsStrategy5(page, header, currency), // AZAD transaction-date-container
-    () => extractTransactionsStrategy6(page, header, currency), // AZAD transaction-link
-    () => extractTransactionsStrategy7(page, header, currency), // AZAD payment status
-    () => extractTransactionsStrategy4(page, header, currency), // Fallback last
-  ], []);
+  const transactions = await firstMatchingStrategy<Transaction[]>(
+    [
+      () => extractTransactionsStrategy0(page, header, currency),
+      () => extractTransactionsStrategy1(page, header, currency),
+      () => extractTransactionsStrategy2(page, header, currency),
+      () => extractTransactionsStrategy3(page, header, currency),
+      () => extractTransactionsStrategy5(page, header, currency), // AZAD transaction-date-container
+      () => extractTransactionsStrategy6(page, header, currency), // AZAD transaction-link
+      () => extractTransactionsStrategy7(page, header, currency), // AZAD payment status
+      () => extractTransactionsStrategy4(page, header, currency), // Fallback last
+    ],
+    [],
+  );
 
   return transactions;
 }
