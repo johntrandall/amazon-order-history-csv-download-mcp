@@ -79,6 +79,28 @@ async function findOrderCards(
         for (let i = 0; i < count; i++) {
           elements.push(locator.nth(i));
         }
+        // Validate before committing to this selector. A genuine order-card set
+        // yields at least one parseable order ID. Amazon BUSINESS renders its
+        // real cards as "#orderCard" (40/page) but ALSO emits exactly one
+        // legacy ".js-order-card" wrapper that is not an order card — and
+        // ".js-order-card" sits earlier in this list. Without this probe that
+        // lone stray shadows the real set, extractOrderHeaders returns zero
+        // headers, and the export completes as a silent 0-row "success".
+        // Verified 2026-09-23: business logs show ".js-order-card found 1
+        // element" and "Returning 0 headers" 72 times each, exact 1:1, while
+        // personal matched >1 on 963 occasions and worked on identical code.
+        const probeLimit = Math.min(count, 3);
+        let probed = "";
+        for (let i = 0; i < probeLimit && !probed; i++) {
+          probed = await extractOrderId(elements[i]).catch(() => "");
+        }
+        if (!probed) {
+          debug(
+            `[findOrderCards] "${selector}" matched ${count} element(s) but none ` +
+              `yielded an order ID - treating as stray, trying next selector`,
+          );
+          continue;
+        }
         return elements;
       }
     } catch (e) {
@@ -104,7 +126,11 @@ async function extractOrderId(
     const popoverAttr = await card
       .locator("[data-a-popover]")
       .first()
-      .getAttribute("data-a-popover")
+      // 1s, not Playwright's 30s default: "#orderCard" matches ~40 elements per
+      // page of which only ~10 are real, and each phantom otherwise burns ~60s
+      // across strategies 1/2/4 — ~30 min/page, blowing the 120s client timeout
+      // while the scrape itself keeps succeeding (Verified 2026-09-23).
+      .getAttribute("data-a-popover", { timeout: 1000 })
       .catch(() => null);
     if (popoverAttr) {
       const match = popoverAttr.match(/orderId['":\s]+([0-9-]+)/);
@@ -118,7 +144,7 @@ async function extractOrderId(
     const text = await card
       .locator('.yohtmlc-order-id span, [data-test-id="order-id"]')
       .first()
-      .textContent()
+      .textContent({ timeout: 1000 }) // see strategy1 note on phantom cards
       .catch(() => null);
     if (text) {
       const cleaned = text.replace(/[^0-9-]/g, "").trim();
@@ -149,7 +175,7 @@ async function extractOrderId(
     const href = await card
       .locator('a[href*="orderID="]')
       .first()
-      .getAttribute("href")
+      .getAttribute("href", { timeout: 1000 }) // see strategy1 note
       .catch(() => null);
     if (href) {
       const match = href.match(/orderID=([0-9-]+)/);
@@ -899,6 +925,28 @@ export async function extractOrderHeaders(
       );
       continue;
     }
+  }
+
+  // Fail loudly when candidate cards were present but none yielded a header.
+  //
+  // This is the difference between "this period has no orders" and "extraction
+  // is broken", and until 2026-09-23 the two were indistinguishable to every
+  // caller: the tool returned status success, rowCount 0, fetchErrors []. That
+  // contract turned a selector bug into a data-integrity problem — the monthly
+  // archive heartbeat verifies exports by checking that every row's date falls
+  // in the file's year and that order IDs are unique, and BOTH checks pass
+  // vacuously on zero rows. So the one mechanism that existed to catch a broken
+  // scrape was blind to it precisely when it mattered, and a 2026-09-16 session
+  // reasonably concluded the Business account was blocked when it was not.
+  //
+  // Zero cards found is still a legitimate empty result and returns normally.
+  if (orderCards.length > 0 && headers.length === 0) {
+    throw new Error(
+      `Order extraction failed: found ${orderCards.length} candidate order ` +
+        `card(s) on the page but extracted 0 headers. This is an extraction ` +
+        `failure, not an empty result — do not treat it as "no orders". ` +
+        `Likely a selector or DOM-shape mismatch for this account type.`,
+    );
   }
 
   debug(`[extractOrderHeaders] Returning ${headers.length} headers`);
