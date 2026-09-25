@@ -121,6 +121,7 @@ async function getBrowserContext(): Promise<BrowserContext> {
  * instead of wedging the server permanently.
  */
 async function getPage(): Promise<Page> {
+  touchIdleTimer();
   try {
     return await acquirePage();
   } catch (error) {
@@ -155,6 +156,78 @@ async function acquirePage(): Promise<Page> {
  * in an operator runbook; this makes it structural.
  */
 const withBrowserLock = createBrowserLock();
+
+/**
+ * Close the shared Chromium after a period with no tool calls.
+ *
+ * Why: the context is lazy-launched (an unused tenant costs nothing) but was
+ * never released once launched, so a single tool call pinned ~1 GB for the
+ * life of the daemon. With three tenants on one Mac that is ~3 GB held for a
+ * scrape that ran for 30 seconds — and it gets worse as the archive refresh
+ * moves to a daily cadence.
+ *
+ * Closing is SAFE, and is in fact how cookies reach the persistent profile:
+ * see shutdown() below, which relies on the same context.close() to flush the
+ * login session. The 'close' listener in getBrowserContext() then discards the
+ * cached handle, so the next tool call transparently relaunches.
+ *
+ * Race safety comes from the existing withBrowserLock mutex rather than new
+ * coordination: the closer takes the same lock every tool call takes, so it
+ * can never close Chromium out from under an in-flight scrape. The
+ * lastActivityAt re-check covers the case where a long call (a multi-year CSV
+ * export) outruns the timer — the timer fires, blocks on the lock, and on
+ * acquiring it sees recent activity and reschedules instead of closing.
+ *
+ * Set AMAZON_ORDERS_IDLE_TIMEOUT_MINUTES=0 to disable.
+ */
+const IDLE_TIMEOUT_MS = (() => {
+  const raw = process.env.AMAZON_ORDERS_IDLE_TIMEOUT_MINUTES;
+  const minutes = raw === undefined || raw === "" ? 15 : Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
+})();
+
+let idleTimer: NodeJS.Timeout | null = null;
+let lastActivityAt = Date.now();
+
+function touchIdleTimer(): void {
+  lastActivityAt = Date.now();
+  if (IDLE_TIMEOUT_MS <= 0) return;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    void closeBrowserForIdle();
+  }, IDLE_TIMEOUT_MS);
+  // Never let the idle timer hold the event loop open at exit.
+  idleTimer.unref();
+}
+
+function cancelIdleTimer(): void {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+async function closeBrowserForIdle(): Promise<void> {
+  await withBrowserLock(async () => {
+    if (Date.now() - lastActivityAt < IDLE_TIMEOUT_MS) {
+      touchIdleTimer();
+      return;
+    }
+    const context = browserContext;
+    if (!context) return;
+    discardBrowser();
+    try {
+      await context.close();
+      console.error(
+        `[browser] idle ${IDLE_TIMEOUT_MS / 60_000}m with no tool calls — ` +
+          "Chromium closed and cookies flushed to the persistent profile; " +
+          "the next tool call relaunches it.",
+      );
+    } catch (error) {
+      console.error(`[browser] idle close failed: ${String(error)}`);
+    }
+  });
+}
 
 /**
  * Validate region parameter and return error response if invalid.
@@ -1523,6 +1596,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) =>
 // failure here costs the login session. Never let it block the exit, and never
 // let an already-dead browser turn shutdown into a hang.
 async function shutdown(signal: string): Promise<void> {
+  cancelIdleTimer();
   const context = browserContext;
   discardBrowser();
   if (context) {
